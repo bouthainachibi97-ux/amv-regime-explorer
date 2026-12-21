@@ -1,117 +1,71 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>EXC2-03 AMV Explorer</title>
-  <style>
-    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; color: #0f172a; }
-    .bar { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; margin-bottom: 1rem; }
-    label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.9rem; }
-    button { padding: 0.55rem 1rem; background: #0f766e; color: #fff; border: 0; border-radius: 6px; cursor: pointer; }
-    canvas { width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; }
-    .meta { margin: 0.75rem 0; font-weight: 600; }
-    .note { font-size: 0.85rem; color: #475569; margin-top: 0.5rem; }
-  </style>
-</head>
-<body>
-  <h2>EXC2-03 AMV Sensitivity Explorer (Client-Side MVP)</h2>
-  <div class="bar">
-    <label>Period (yr) <input id="period" type="number" value="65" min="20" max="140" /></label>
-    <label>Warming Gain <input id="gain" type="number" value="0.45" min="0" max="2" step="0.05" /></label>
-    <label>Seed <input id="seed" type="number" value="42" min="1" max="9999" /></label>
-    <button onclick="render()">Update</button>
-    <button onclick="downloadCSV()" style="background:#1d4ed8;">Download CSV</button>
-  </div>
-  <div class="meta" id="summary"></div>
-  <canvas id="chart" width="900" height="360"></canvas>
-  <p class="note">Synthetic AR(1) + multidecadal sensitivity prototype for EXC2-03 (not CMIP/PMIP or reanalysis data).</p>
+from pathlib import Path
+import gradio as gr
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
-  <script>
-    let lastRows = [];
 
-    function mulberry32(a) {
-      return function() {
-        let t = a += 0x6D2B79F5;
-        t = Math.imul(t ^ t >>> 15, t | 1);
-        t ^= t + Math.imul(t ^ t >>> 7, t | 61);
-        return ((t ^ t >>> 14) >>> 0) / 4294967296;
-      };
-    }
+def run_amv(period_yr: float = 65.0, warming_gain: float = 0.45, seed: int = 42):
+    years = 400
+    rng = np.random.default_rng(int(seed))
+    t = np.arange(years, dtype=float)
 
-    function randn(rng) {
-      const u = Math.max(1e-7, rng()), v = rng();
-      return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-    }
+    regime = 1.0 / (1.0 + np.exp(-(t - years * 0.55) / 25.0))
+    amp = 0.22 * (1.0 + warming_gain * regime)
+    forced = 0.35 * regime
 
-    function render() {
-      const period = Number(document.getElementById("period").value) || 65;
-      const gain = Number(document.getElementById("gain").value) || 0.45;
-      const seed = Number(document.getElementById("seed").value) || 42;
-      const rng = mulberry32(seed);
+    eps = rng.normal(0.0, 0.12, size=years)
+    ar1 = np.zeros(years)
+    for i in range(1, years):
+        ar1[i] = 0.85 * ar1[i - 1] + eps[i]
 
-      const N = 400;
-      let ar = 0;
-      const sst = [];
-      for (let t = 0; t < N; t++) {
-        const regime = 1 / (1 + Math.exp(-(t - N * 0.55) / 25));
-        const amp = 0.22 * (1 + gain * regime);
-        const forced = 0.35 * regime;
-        ar = 0.85 * ar + 0.12 * randn(rng);
-        const val = amp * Math.sin((2 * Math.PI * t) / period + 0.25 * Math.sin((2 * Math.PI * t) / 200)) + forced + ar;
-        sst.push(val);
-      }
+    sst = amp * np.sin(2.0 * np.pi * t / period_yr + 0.25 * np.sin(2.0 * np.pi * t / 200.0)) + forced + ar1
+    df = pd.DataFrame({
+        "year": np.arange(1627, 1627 + years),
+        "sst_anomaly_c": sst,
+        "rolling_30yr_c": pd.Series(sst).rolling(30, center=True, min_periods=1).mean(),
+    })
 
-      const roll = sst.map((_, i) => {
-        const s = Math.max(0, i - 15), e = Math.min(N, i + 15);
-        const slice = sst.slice(s, e);
-        return slice.reduce((a, b) => a + b, 0) / slice.length;
-      });
+    centered = sst - sst.mean()
+    freqs = np.fft.rfftfreq(years, d=1.0)
+    power = np.abs(np.fft.rfft(centered)) ** 2
+    mask = freqs > 0
+    periods = 1.0 / freqs[mask]
+    power = power[mask]
+    band = (periods >= 15.0) & (periods <= 180.0)
+    peak_period = float(periods[band][int(np.argmax(power[band]))])
 
-      lastRows = sst.map((v, i) => ({ year: 1627 + i, sst_c: v.toFixed(4), rolling_30yr_c: roll[i].toFixed(4) }));
+    half = years // 2
+    var_ratio = float(df["sst_anomaly_c"].iloc[half:].std() / df["sst_anomaly_c"].iloc[:half].std())
 
-      const std = arr => {
-        const m = arr.reduce((a, b) => a + b, 0) / arr.length;
-        return Math.sqrt(arr.reduce((a, b) => a + (b - m) ** 2, 0) / arr.length);
-      };
-      const ratio = (std(sst.slice(200)) / Math.max(1e-6, std(sst.slice(0, 200)))).toFixed(3);
-      document.getElementById("summary").textContent = `Input Period: ${period} yr | Late/Early STD Ratio: ${ratio}`;
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(9, 5), constrained_layout=True)
+    ax1.plot(df["year"], df["sst_anomaly_c"], color="#64748b", lw=0.7, alpha=0.7, label="Synthetic annual")
+    ax1.plot(df["year"], df["rolling_30yr_c"], color="#0f766e", lw=2.0, label="30-yr mean")
+    ax1.legend(frameon=False)
+    ax2.plot(periods[band], power[band], color="#1d4ed8", lw=1.5)
+    ax2.axvline(peak_period, color="#dc2626", ls="--", label=f"Peak ~ {peak_period:.1f} yr")
+    ax2.legend(frameon=False)
 
-      const c = document.getElementById("chart");
-      const ctx = c.getContext("2d");
-      ctx.clearRect(0, 0, c.width, c.height);
+    out_csv = Path("summary_amv.csv")
+    pd.DataFrame([{
+        "peak_period_yr": round(peak_period, 2),
+        "variance_ratio": round(var_ratio, 4),
+    }]).to_csv(out_csv, index=False)
 
-      const pad = 40, w = c.width - pad * 2, h = c.height - pad * 2;
-      const minV = Math.min(...sst) - 0.1, maxV = Math.max(...sst) + 0.1;
-      const yMap = v => pad + h - ((v - minV) / (maxV - minV)) * h;
+    return fig, f"Peak: {peak_period:.1f} yr | Ratio: {var_ratio:.3f}", str(out_csv)
 
-      ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1;
-      ctx.beginPath();
-      sst.forEach((v, i) => {
-        const x = pad + (i / (N - 1)) * w, y = yMap(v);
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      });
-      ctx.stroke();
 
-      ctx.strokeStyle = "#0f766e"; ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      roll.forEach((v, i) => {
-        const x = pad + (i / (N - 1)) * w, y = yMap(v);
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-    }
+demo = gr.Interface(
+    fn=run_amv,
+    inputs=[
+        gr.Slider(20, 140, value=65, step=1, label="Period (yr)"),
+        gr.Slider(0, 2, value=0.45, step=0.05, label="Warming Gain"),
+        gr.Number(value=42, label="Seed"),
+    ],
+    outputs=[gr.Plot(), gr.Textbox(label="Summary"), gr.File(label="CSV")],
+    title="EXC2-03 AMV Sensitivity MVP (Synthetic)",
+    description="Synthetic testbed for sensitivity checks only; not CMIP/PMIP data.",
+)
 
-    function downloadCSV() {
-      const csv = ["year,sst_c,rolling_30yr_c", ...lastRows.map(r => `${r.year},${r.sst_c},${r.rolling_30yr_c}`)].join("\n");
-      const blob = new Blob([csv], { type: "text/csv" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "amv_synthetic.csv";
-      a.click();
-    }
-
-    render();
-  </script>
-</body>
-</html>
+if __name__ == "__main__":
+    demo.launch()
